@@ -436,31 +436,30 @@ class Lifter:
             return f"ES_BASE + ({addr})"
         return addr
 
+    @staticmethod
+    def _mem_prefix(mem) -> str:
+        """SMEM for esp-relative operands (the thread's own stack: RECOMP_PLAIN_STACK makes them plain), else MEM.
+        As pcrecomp upstream (third_party/pcrecomp); not ebp-relative, which optimised MSVC code uses freely."""
+        return 'SMEM' if mem.base == X86_REG_ESP and not mem.segment else 'MEM'
+
     def _fmt_mem_read(self, mem, size: int) -> str:
         """Format a memory read."""
         addr = self._fmt_mem_addr(mem)
-        if size == 1:
-            return f"MEM8({addr})"
-        elif size == 2:
-            return f"MEM16({addr})"
-        elif size == 4:
-            return f"MEM32({addr})"
-        elif size == 8:
-            return f"MEM64({addr})"
-        return f"MEM32({addr})"
+        p = self._mem_prefix(mem)
+        bits = {1: 8, 2: 16, 4: 32, 8: 64}.get(size, 32)
+        return f"{p}{bits}({addr})"
 
     def _fmt_mem_write(self, mem, size: int, value: str) -> str:
         """Format a memory write."""
         addr = self._fmt_mem_addr(mem)
+        p = self._mem_prefix(mem)
         if size == 1:
-            return f"MEM8({addr}) = (uint8_t)({value})"
+            return f"{p}8({addr}) = (uint8_t)({value})"
         elif size == 2:
-            return f"MEM16({addr}) = (uint16_t)({value})"
-        elif size == 4:
-            return f"MEM32({addr}) = {value}"
+            return f"{p}16({addr}) = (uint16_t)({value})"
         elif size == 8:
-            return f"MEM64({addr}) = {value}"
-        return f"MEM32({addr}) = {value}"
+            return f"{p}64({addr}) = {value}"
+        return f"{p}32({addr}) = {value}"
 
     def _fmt_lea(self, mem) -> str:
         """Format LEA (just the address calculation, no memory access)."""
@@ -836,6 +835,16 @@ class Lifter:
             if len(ops) == 2 and ops[1].type == X86_OP_MEM:
                 addr = self._fmt_lea(ops[1].mem)
                 lines.append(f"{self._fmt_write(ops[0], addr)}; {comment}")
+
+        elif m == 'xchg' and len(ops) == 2 and any(o.type == X86_OP_MEM for o in ops) \
+                and op_bits(ops[0]) in (8, 32):
+            # xchg with memory is always locked: atomic (recomp_xchg32 / recomp_xchg8), as the PC port's pcrecomp:
+            # guest threads run at once with RECOMP_THREADED.
+            mem, reg = (ops[0], ops[1]) if ops[0].type == X86_OP_MEM else (ops[1], ops[0])
+            addr = self._fmt_mem_addr(mem.mem)
+            fn, ct = ('recomp_xchg32', 'uint32_t') if op_bits(mem) == 32 else ('recomp_xchg8', 'uint8_t')
+            lines.append(f"{{ {ct} _xo = {fn}({addr}, ({ct})({self._fmt_read(reg)})); "
+                         f"{self._fmt_write(reg, '_xo')}; }} {comment}")
 
         elif m == 'xchg':
             if len(ops) == 2:
@@ -1852,6 +1861,16 @@ class Lifter:
         # counts and spin locks. lift32 had neither, so a release never
         # dropped its count (Tiberium Wars: 21 sites). Lifted code runs under
         # one machine lock, so the plain read-modify-write is already atomic.
+        elif m == 'xadd' and len(ops) == 2 and ops[0].type == X86_OP_MEM and op_bits(ops[0]) == 32:
+            # Atomic (recomp_xadd32): guest threads may run at once (RECOMP_THREADED).
+            addr = self._fmt_mem_addr(ops[0].mem)
+            b = self._fmt_read(ops[1])
+            lines.append(f"{{ uint32_t _xb = {b}, _xo = recomp_xadd32({addr}, _xb); {comment}")
+            lines.append("  " + self._flag_capture('_xo', '_xb', 32))
+            lines.append("  _cf = (uint32_t)((uint32_t)(_flag_a + _flag_b) < (uint32_t)_flag_a);")
+            lines.append(f"  {self._fmt_write(ops[1], '_xo')}; }}")
+            self._flag_state = ('add', "_flag_a, _flag_b")
+
         elif m == 'xadd' and len(ops) == 2:
             a = self._fmt_read(ops[0])
             b = self._fmt_read(ops[1])
@@ -1860,6 +1879,17 @@ class Lifter:
             lines.append(f"{{ uint32_t _old = {a}, _sum = {a} + {b}; {self._fmt_write(ops[1], '_old')}; "
                          f"{self._fmt_write(ops[0], '_sum')}; }} {comment}")
             self._flag_state = ('add', "_flag_a, _flag_b")
+
+        elif m == 'cmpxchg' and len(ops) == 2 and ops[0].type == X86_OP_MEM and op_bits(ops[0]) == 32:
+            # Atomic (recomp_cas32): compare eax with the destination (flags as cmp eax, old); equal: it takes
+            # the source, else eax takes it.
+            addr = self._fmt_mem_addr(ops[0].mem)
+            src = self._fmt_read(ops[1])
+            lines.append(f"{{ uint32_t _ce = eax, _co = recomp_cas32({addr}, _ce, {src}); {comment}")
+            lines.append("  " + self._flag_capture('_ce', '_co', 32))
+            lines.append("  _cf = (uint32_t)((uint32_t)_flag_a < (uint32_t)_flag_b);")
+            lines.append("  eax = _co; }")
+            self._flag_state = ('cmp', "_flag_a, _flag_b")
 
         elif m == 'cmpxchg' and len(ops) == 2:
             # Compare the accumulator with the destination (flags as cmp);
@@ -1977,7 +2007,7 @@ class Lifter:
             lines.append(f"_st[0] = cos(_st[0]); _fpu_cmp = 1; {comment}")
 
         elif m == 'fsincos':
-            lines.append(f"{{ double _a = _st[0]; _st[0] = cos(_a); fp_push(sin(_a)); }} _fpu_cmp = 1; {comment}")
+            lines.append(f"{{ double _a = _st[0]; _st[0] = sin(_a); fp_push(cos(_a)); }} _fpu_cmp = 1; {comment}")
 
         elif m == 'fpatan':
             lines.append(f"{{ double _v = fp_pop(); _st[0] = atan2(_v, _st[0]); }} {comment}")
@@ -2123,6 +2153,36 @@ class Lifter:
         elif m in MMX_BINOPS:
             expr = MMX_BINOPS[m].format(a=self._mm_read(ops[0]), b=self._mm_read(ops[1]))
             lines.append(f"{self._mm_write(ops[0], expr)}; {comment}")
+
+        elif m in ('pavgb', 'pavgw', 'pminub', 'pmaxub', 'pminsw', 'pmaxsw', 'pmulhuw') and \
+                ops[0].type == X86_OP_REG and ops[0].reg in MMX_REGS:
+            # Arkham City's colour code (from the PC port's pcrecomp, inline): lane by lane on 64 bits.
+            bits = 8 if m[-1] == 'b' else 16
+            mask = (1 << bits) - 1
+            a, b = f"((_a >> ({bits} * _k)) & {mask}u)", f"((_b >> ({bits} * _k)) & {mask}u)"
+            sa = f"(int16_t){a}" if m in ('pminsw', 'pmaxsw') else a
+            sb = f"(int16_t){b}" if m in ('pminsw', 'pmaxsw') else b
+            expr = {'pavgb': f"({a} + {b} + 1) >> 1", 'pavgw': f"({a} + {b} + 1) >> 1",
+                    'pminub': f"{a} < {b} ? {a} : {b}", 'pmaxub': f"{a} > {b} ? {a} : {b}",
+                    'pminsw': f"{sa} < {sb} ? {a} : {b}", 'pmaxsw': f"{sa} > {sb} ? {a} : {b}",
+                    'pmulhuw': f"({a} * {b}) >> 16"}[m]
+            lines.append(f"{{ uint64_t _a = {self._mm_read(ops[0])}, _b = {self._mm_read(ops[1])}, _r = 0; "
+                         f"for (int _k = 0; _k < {64 // bits}; _k++) _r |= (uint64_t)(({expr}) & {mask}u) << ({bits} * _k); "
+                         f"{self._mm_write(ops[0], '_r')}; }} {comment}")
+
+        elif m == 'pshufw':
+            imm = ops[2].imm & 0xFF
+            words = ' | '.join(f"(((_a >> {16 * ((imm >> (2 * i)) & 3)}) & 0xFFFFull) << {16 * i})" for i in range(4))
+            lines.append(f"{{ uint64_t _a = {self._mm_read(ops[1])}; {self._mm_write(ops[0], f'({words})')}; }} {comment}")
+
+        elif m == 'pextrw' and ops[1].type == X86_OP_REG and ops[1].reg in MMX_REGS:
+            shift = 16 * (ops[2].imm & 3)
+            lines.append(f"{self._fmt_write(ops[0], f'(uint32_t)(({self._mm_read(ops[1])} >> {shift}) & 0xFFFFu)')}; {comment}")
+
+        elif m == 'pinsrw' and ops[0].type == X86_OP_REG and ops[0].reg in MMX_REGS:
+            shift = 16 * (ops[2].imm & 3)
+            value = f"(((({self._mm_read(ops[0])}) & ~(0xFFFFull << {shift})) | ((uint64_t)(uint16_t)({self._fmt_read(ops[1])}) << {shift})))"
+            lines.append(f"{self._mm_write(ops[0], value)}; {comment}")
 
         elif m in MMX_SHIFTS:
             expr = f"{MMX_SHIFTS[m]}({self._mm_read(ops[0])}, {self._mm_count(ops[1])})"

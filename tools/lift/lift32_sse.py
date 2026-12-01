@@ -43,6 +43,11 @@ SHIFTS = {'psrlw': ('u16', 16, 0), 'psrld': ('u32', 32, 0), 'psrlq': ('u64', 64,
 # pcmpXXx on xmm: (lane kind, C comparison); the gt forms are signed.
 PCMP = {'pcmpeqb': ('u8', '=='), 'pcmpeqw': ('u16', '=='), 'pcmpeqd': ('u32', '=='),
         'pcmpgtb': ('i8', '>'), 'pcmpgtw': ('i16', '>'), 'pcmpgtd': ('i32', '>')}
+# Packed integer SSE2 forms that act on each 64-bit half on its own: the MMX helper of the same name, twice.
+XMM_HALVES = {'paddw': 'mmx_paddw', 'psubw': 'mmx_psubw', 'paddsw': 'mmx_paddsw', 'psubsw': 'mmx_psubsw',
+              'paddusw': 'mmx_paddusw', 'psubusw': 'mmx_psubusw', 'paddb': 'mmx_paddb', 'psubb': 'mmx_psubb',
+              'paddusb': 'mmx_paddusb', 'psubusb': 'mmx_psubusb', 'paddsb': 'mmx_paddsb', 'psubsb': 'mmx_psubsb',
+              'pmulhw': 'mmx_pmulhw', 'pmullw': 'mmx_pmullw', 'pmaddwd': 'mmx_pmaddwd'}
 _CT = {'u8': 'uint8_t', 'u16': 'uint16_t', 'u32': 'uint32_t', 'u64': 'uint64_t'}
 
 
@@ -248,6 +253,31 @@ def lift_sse(L, m, ops, comment):
         return one(f"{{ uint32_t _m = 0; for (int _k = 0; _k < 16; _k++) "
                    f"_m |= (uint32_t)(_xmm[{_xi(s)}].u8[_k] >> 7) << _k; "
                    f"{L._fmt_write(d, '_m')}; }}")
+
+    # Packed word arithmetic and the byte/word packs and unpacks on xmm (Arkham City's video and colour code;
+    # from the PC port's pcrecomp): each is the MMX helper on the two quadword halves, or on the halves
+    # rearranged where the xmm form crosses them.
+    if m in XMM_HALVES and di is not None:
+        h = XMM_HALVES[m]
+        return one(f"{{ xmm_t _s = {X(s)}, _d = _xmm[{di}]; _xmm[{di}].u64[0] = {h}(_d.u64[0], _s.u64[0]); "
+                   f"_xmm[{di}].u64[1] = {h}(_d.u64[1], _s.u64[1]); }}")
+    if m in ('punpcklbw', 'punpcklwd', 'punpckhbw', 'punpckhwd') and di is not None:
+        q = 1 if m.startswith('punpckh') else 0
+        w = m[-2:]
+        return one(f"{{ xmm_t _s = {X(s)}, _d = _xmm[{di}]; "
+                   f"_xmm[{di}].u64[0] = mmx_punpckl{w}(_d.u64[{q}], _s.u64[{q}]); "
+                   f"_xmm[{di}].u64[1] = mmx_punpckh{w}(_d.u64[{q}], _s.u64[{q}]); }}")
+    if m in ('packuswb', 'packsswb', 'packssdw') and di is not None:
+        return one(f"{{ xmm_t _s = {X(s)}, _d = _xmm[{di}]; "
+                   f"_xmm[{di}].u64[0] = mmx_{m}(_d.u64[0], _d.u64[1]); "
+                   f"_xmm[{di}].u64[1] = mmx_{m}(_s.u64[0], _s.u64[1]); }}")
+    if m in ('pshuflw', 'pshufhw') and di is not None:
+        i = ops[2].imm
+        h = 4 if m == 'pshufhw' else 0
+        keep = 1 if h == 0 else 0
+        return one(f"{{ xmm_t _s = {X(s)}; _xmm[{di}].u64[{keep}] = _s.u64[{keep}]; "
+                   + ' '.join(f"_xmm[{di}].u16[{h + j}] = _s.u16[{h + ((i >> (2 * j)) & 3)}];" for j in range(4))
+                   + " }")
 
     # ---- conversions ------------------------------------------------------------
     if m in ('cvtsi2ss', 'cvtsi2sd'):
