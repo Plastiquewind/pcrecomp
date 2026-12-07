@@ -583,102 +583,22 @@ class Lifter:
         ea = insn.address
 
         # ---- packed integer ----
-        if m in PLANE:
-            fld, n, op = PLANE[m]
+        # Whole-register helpers (cpu64.h): one call per instruction, XMM in and XMM out. Spelling every lane out
+        # here made each instruction eight or sixteen narrow stores into the CPU struct, which no compiler turns back
+        # into a vector register.
+        if m in PLANE or m in PSAT or m in PCMP or m in PMINMAX:
             k = self._xi(d)
-            out = ['{ XMM _s = %s;' % self._xm(insn, s)]
-            for i in range(n):
-                out.append(' c->xmm[%d].%s[%d] %s= _s.%s[%d];' % (k, fld, i, op, fld, i))
-            out.append(' }')
-            return [''.join(out)]
-
-        if m in PSAT:
-            fld, n, _sgn, add, lo, hi = PSAT[m]
-            k = self._xi(d)
-            cast = ('int%s_t' if fld[0] == 'i' else 'uint%s_t') % fld[1:]
-            out = ['{ XMM _d = c->xmm[%d], _s = %s; int64_t _v;' % (k, self._xm(insn, s))]
-            for i in range(n):
-                out.append(' _v = (int64_t)_d.%s[%d] %s (int64_t)_s.%s[%d];'
-                           ' c->xmm[%d].%s[%d] = (%s)(_v < %d ? %d : _v > %d ? %d : _v);'
-                           % (fld, i, '+' if add else '-', fld, i,
-                              k, fld, i, cast, lo, lo, hi, hi))
-            out.append(' }')
-            return [''.join(out)]
-
-        if m in PCMP:
-            fld, n, op = PCMP[m]
-            k = self._xi(d)
-            ufld = 'u' + fld[1:]
-            ones = (1 << (128 // n)) - 1
-            out = ['{ XMM _d = c->xmm[%d], _s = %s;' % (k, self._xm(insn, s))]
-            for i in range(n):
-                out.append(' c->xmm[%d].%s[%d] = (_d.%s[%d] %s _s.%s[%d])'
-                           ' ? UINT64_C(%d) : 0;'
-                           % (k, ufld, i, fld, i, op, fld, i, ones))
-            out.append(' }')
-            return [''.join(out)]
-
-        if m in PMINMAX:
-            fld, n, op = PMINMAX[m]
-            k = self._xi(d)
-            out = ['{ XMM _d = c->xmm[%d], _s = %s;' % (k, self._xm(insn, s))]
-            for i in range(n):
-                out.append(' c->xmm[%d].%s[%d] = _d.%s[%d] %s _s.%s[%d]'
-                           ' ? _d.%s[%d] : _s.%s[%d];'
-                           % (k, fld, i, fld, i, op, fld, i, fld, i, fld, i))
-            out.append(' }')
-            return [''.join(out)]
+            return ['c->xmm[%d] = sse_%s(c->xmm[%d], %s);' % (k, m, k, self._xm(insn, s))]
 
         if m in PSHUF:
-            fld, n, base, total = PSHUF[m]
             k = self._xi(d)
-            imm = ops[2].imm & 0xFF
-            sel = [(imm >> (2 * i)) & 3 for i in range(4)]
-            out = ['{ XMM _s = %s;' % self._xm(insn, s)]
-            # The half this form does not touch is still COPIED, because the
-            # source may be memory or another register.
-            for i in range(total):
-                if base <= i < base + n:
-                    out.append(' c->xmm[%d].%s[%d] = _s.%s[%d];'
-                               % (k, fld, i, fld, base + sel[i - base]))
-                else:
-                    out.append(' c->xmm[%d].%s[%d] = _s.%s[%d];' % (k, fld, i, fld, i))
-            out.append(' }')
-            return [''.join(out)]
+            # The half a word form does not touch is still COPIED from the source, which may be memory or another
+            # register: the helper takes the whole source.
+            return ['c->xmm[%d] = sse_%s(%s, %du);' % (k, m, self._xm(insn, s), ops[2].imm & 0xFF)]
 
-        if m in ('pmullw', 'pmulhw', 'pmulhuw'):
+        if m in ('pmullw', 'pmulhw', 'pmulhuw', 'pmaddwd', 'pavgb', 'pavgw'):
             k = self._xi(d)
-            fld = 'u16' if m == 'pmulhuw' else 'i16'
-            shift = 0 if m == 'pmullw' else 16
-            out = ['{ XMM _d = c->xmm[%d], _s = %s;' % (k, self._xm(insn, s))]
-            for i in range(8):
-                out.append(' c->xmm[%d].u16[%d] = (uint16_t)(((int32_t)_d.%s[%d] *'
-                           ' (int32_t)_s.%s[%d]) >> %d);'
-                           % (k, i, fld, i, fld, i, shift))
-            out.append(' }')
-            return [''.join(out)]
-
-        if m == 'pmaddwd':
-            k = self._xi(d)
-            out = ['{ XMM _d = c->xmm[%d], _s = %s;' % (k, self._xm(insn, s))]
-            for i in range(4):
-                out.append(' c->xmm[%d].i32[%d] = (int32_t)_d.i16[%d] * _s.i16[%d]'
-                           ' + (int32_t)_d.i16[%d] * _s.i16[%d];'
-                           % (k, i, 2 * i, 2 * i, 2 * i + 1, 2 * i + 1))
-            out.append(' }')
-            return [''.join(out)]
-
-        if m in ('pavgb', 'pavgw'):
-            k = self._xi(d)
-            fld, n = ('u8', 16) if m == 'pavgb' else ('u16', 8)
-            cast = 'uint8_t' if m == 'pavgb' else 'uint16_t'
-            out = ['{ XMM _d = c->xmm[%d], _s = %s;' % (k, self._xm(insn, s))]
-            for i in range(n):
-                out.append(' c->xmm[%d].%s[%d] = (%s)(((uint32_t)_d.%s[%d] +'
-                           ' _s.%s[%d] + 1) >> 1);'
-                           % (k, fld, i, cast, fld, i, fld, i))
-            out.append(' }')
-            return [''.join(out)]
+            return ['c->xmm[%d] = sse_%s(c->xmm[%d], %s);' % (k, m, k, self._xm(insn, s))]
 
         if m == 'pmovmskb':
             n = self._xi(s)
@@ -690,15 +610,7 @@ class Lifter:
             # A whole-register BYTE shift, not a lane shift - the one member of
             # the family whose count is in bytes.
             k = self._xi(d)
-            nb = min(ops[1].imm & 0xFF, 16)
-            left = m == 'pslldq'
-            out = ['{ XMM _d = c->xmm[%d];' % k]
-            for i in range(16):
-                src = i - nb if left else i + nb
-                out.append(' c->xmm[%d].u8[%d] = %s;'
-                           % (k, i, ('_d.u8[%d]' % src) if 0 <= src < 16 else '0'))
-            out.append(' }')
-            return [''.join(out)]
+            return ['c->xmm[%d] = sse_%s(c->xmm[%d], %du);' % (k, m, k, min(ops[1].imm & 0xFF, 16))]
 
         if m == 'pshufb':
             k = self._xi(d)
@@ -745,34 +657,13 @@ class Lifter:
             out.append(' }')
             return [''.join(out)]
 
-        if m in PUNPCK:
-            fld, n, base = PUNPCK[m]
+        if m in PUNPCK or m in PACK:
+            # PACKUSWB is the odd one of the pack family: signed source, UNSIGNED destination, which is what makes it
+            # the one used for colour clamping. The helpers carry each form's bounds.
             k = self._xi(d)
-            out = ['{ XMM _d = c->xmm[%d], _s = %s;' % (k, self._xm(insn, s))]
-            for i in range(n):
-                out.append(' c->xmm[%d].%s[%d] = _d.%s[%d];'
-                           % (k, fld, 2 * i, fld, base + i))
-                out.append(' c->xmm[%d].%s[%d] = _s.%s[%d];'
-                           % (k, fld, 2 * i + 1, fld, base + i))
-            out.append(' }')
-            return [''.join(out)]
-
-        if m in PACK:
-            sf, df, n, lo, hi = PACK[m]
-            k = self._xi(d)
-            out = ['{ XMM _d = c->xmm[%d], _s = %s; int64_t _v;' % (k, self._xm(insn, s))]
-            for i in range(2 * n):
-                src = '_d' if i < n else '_s'
-                j = i if i < n else i - n
-                cast = ('int%s_t' if df[0] == 'i' else 'uint%s_t') % df[1:]
-                out.append(' _v = %s.%s[%d];'
-                           ' c->xmm[%d].%s[%d] = (%s)(_v < %d ? %d : _v > %d ? %d : _v);'
-                           % (src, sf, j, k, df, i, cast, lo, lo, hi, hi))
-            out.append(' }')
-            return [''.join(out)]
+            return ['c->xmm[%d] = sse_%s(c->xmm[%d], %s);' % (k, m, k, self._xm(insn, s))]
 
         if m in PSHIFT:
-            fld, n, kind = PSHIFT[m]
             k = self._xi(d)
             if s.type == X86_OP_IMM:
                 cnt = 'UINT64_C(%d)' % (s.imm & 0xFF)
@@ -780,26 +671,10 @@ class Lifter:
                 cnt = 'c->xmm[%d].u64[0]' % self._xi(s)
             else:
                 return [_todo(ea, '%s %s' % (m, insn.op_str))]
-            width = {'u16': 16, 'i16': 16, 'u32': 32, 'i32': 32, 'u64': 64}[fld]
-            out = ['{ uint64_t _n = %s;' % cnt]
-            # A count at or past the width zeroes the lanes, except for an
-            # arithmetic shift, which saturates to the sign. Not an edge case:
-            # `psrad xmm, 31` broadcasting a sign mask is the idiom this family
-            # is mostly used for, and 31 is one short of the cliff.
-            if kind == 'a':
-                out.append(' if (_n > %d) _n = %d;' % (width - 1, width - 1))
-                body = ' c->xmm[%d].%s[%%d] = (%s)(c->xmm[%d].%s[%%d] >> _n);' \
-                       % (k, fld, fld.replace('i', 'int') + '_t', k, fld)
-            else:
-                out.append(' if (_n > %d) _n = %d;' % (width, width))
-                op = '<<' if kind == 'l' else '>>'
-                body = ' c->xmm[%d].%s[%%d] = _n == %d ? 0 :' \
-                       ' (c->xmm[%d].%s[%%d] %s _n);' \
-                       % (k, fld, width, k, fld, op)
-            for i in range(n):
-                out.append(body % (i, i))
-            out.append(' }')
-            return [''.join(out)]
+            # A count at or past the width zeroes the lanes, except for an arithmetic shift, which saturates to the
+            # sign (cpu64.h). Not an edge case: `psrad xmm, 31` broadcasting a sign mask is the idiom this family is
+            # mostly used for, and 31 is one short of the cliff.
+            return ['c->xmm[%d] = sse_%s(c->xmm[%d], %s);' % (k, m, k, cnt)]
 
         # ---- scalar moves ----
         if m in ('movss', 'movsd'):
@@ -890,12 +765,8 @@ class Lifter:
         # lanes alias. Writing lane 0 before reading lane 1 of the same register
         # would be right by luck here but not for shufps below, so both do it.
         if m in PACKED_ARITH:
-            op, fld, lanes = PACKED_ARITH[m]
             n = self._xi(d)
-            body = ' '.join('c->xmm[%d].%s[%d] = c->xmm[%d].%s[%d] %s _s.%s[%d];'
-                            % (n, fld, i, n, fld, i, op, fld, i)
-                            for i in range(lanes))
-            return ['{ XMM _s = %s; %s }' % (self._xm(insn, s), body)]
+            return ['c->xmm[%d] = sse_%s(c->xmm[%d], %s);' % (n, m, n, self._xm(insn, s))]
 
         if m in PACKED_MINMAX:
             fn, fld, lanes = PACKED_MINMAX[m]

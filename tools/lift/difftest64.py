@@ -24,8 +24,14 @@ Scope, and why it is drawn here:
 
 Usage:
   py -3.11 difftest64.py <game.exe> <funcs.txt> [--count N] [--vex] [--only mn1,mn2]
-                         [--seeds N] [--trials N] [--keep]
+                         [--seeds N] [--trials N] [--keep] [--clang PATH]
   py -3.11 difftest64.py --fprem-loop
+
+The harness is built with MSVC (cl and ml64, from the newest Visual Studio that vswhere reports). cpu64.h has two
+bodies for its packed operations: vector extensions for GCC and Clang, lane loops for any other compiler, and cl
+only ever sees the second. --clang PATH builds the C with that clang in cl mode instead (any clang works, an
+Android NDK's included, since vcvars64 supplies the Windows headers and libraries), which tests the vector bodies
+that the ARM64 build of a port compiles. Run it both ways after changing those helpers.
 
 The x87 forms are compared with the x87 stack seeded (st(0) = x, st(1) = y) and
 captured, because they are the one family whose operands are not GPRs. FPREM is
@@ -227,6 +233,21 @@ def classify(md, insn):
     if basem & idxm:
         return (False, 0, 0, 0)
     return (True, basem, idxm, mdisp)
+
+
+def vcvars64():
+    """vcvars64.bat of the newest Visual Studio with the C++ tools, as vswhere reports it; the 2022 Community path
+    when vswhere is missing."""
+    vswhere = os.path.join(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)'),
+                           'Microsoft Visual Studio', 'Installer', 'vswhere.exe')
+    if os.path.exists(vswhere):
+        r = subprocess.run([vswhere, '-latest', '-products', '*', '-requires',
+                            'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'],
+                           capture_output=True, text=True)
+        root = r.stdout.strip().splitlines()[0] if r.returncode == 0 and r.stdout.strip() else ''
+        if root:
+            return os.path.join(root, 'VC', 'Auxiliary', 'Build', 'vcvars64.bat')
+    return r'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat'
 
 
 def collect_corpus(pe, funcs, want, only_vex=False, only=None):
@@ -742,8 +763,7 @@ def run_fprem_loop_probe():
     bat = os.path.join(outdir, 'build.bat')
     with open(bat, 'w') as f:
         f.write('@echo off\r\n')
-        f.write('call "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community'
-                '\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul 2>&1\r\n')
+        f.write('call "%s" >nul 2>&1\r\n' % vcvars64())
         f.write('cd /d "%s"\r\n' % outdir)
         # Distinct basenames: cl compiles the .c to <name>.obj, so an asm object with the same name would be
         # overwritten by the compile before the linker ever saw the loop routines.
@@ -791,6 +811,11 @@ def main():
         i = argv.index('--trials')
         ntrials = int(argv[i + 1])
         del argv[i:i + 2]
+    clang = None
+    if '--clang' in argv:
+        i = argv.index('--clang')
+        clang = argv[i + 1]
+        del argv[i:i + 2]
     if '--keep' in argv:
         keep = True
         argv.remove('--keep')
@@ -830,12 +855,13 @@ def main():
     bat = os.path.join(outdir, 'build.bat')
     with open(bat, 'w') as f:
         f.write('@echo off\r\n')
-        f.write('call "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community'
-                '\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul 2>&1\r\n')
+        f.write('call "%s" >nul 2>&1\r\n' % vcvars64())
         f.write('cd /d "%s"\r\n' % outdir)
         f.write('ml64 /nologo /c difftest64.asm >build.log 2>&1 || exit /b 1\r\n')
-        f.write('cl /nologo /std:c11 /Od /W3 dtmain.c difftest64.obj /Fe:difftest64.exe '
-                '>>build.log 2>&1 || exit /b 1\r\n')
+        cc = '"%s" --driver-mode=cl -fuse-ld=link' % clang if clang else 'cl'   # MSVC's linker, from vcvars64
+        f.write('%s /nologo /std:c11 /Od /W3 dtmain.c difftest64.obj /Fe:difftest64.exe '
+                '>>build.log 2>&1 || exit /b 1\r\n' % cc)
+    print('[*] compiler: %s' % (clang or 'cl'))
     r = subprocess.run(['cmd', '/c', bat], capture_output=True, text=True)
     log = os.path.join(outdir, 'build.log')
     if r.returncode != 0:

@@ -665,6 +665,263 @@ static inline int divs128_64(uint64_t hi, uint64_t lo, uint64_t d, uint64_t *q, 
     return 1;
 }
 
+/*
+ * Packed integer and float operations on whole registers: XMM in, XMM out.
+ *
+ * The lifter emits one call per instruction (c->xmm[d] = sse_paddw(c->xmm[d], src)) rather than one assignment per
+ * lane. Lane by lane, every instruction became eight or sixteen narrow stores into the CPU struct, which no compiler
+ * turns back into a register: a colour-conversion loop of thirty SSE2 instructions ran as about 2,900 ARM instructions,
+ * most of them byte and halfword stores. Here each operation is one 16-byte load, the operation and one store, and the
+ * compiler keeps values in vector registers between instructions where it can.
+ *
+ * With GCC or Clang the bodies use the compilers' vector extensions, so they become NEON (or SSE on an x86 host) at
+ * any optimisation level. Any other compiler gets the plain lane loops, which compute exactly the same result; the
+ * x86-64 differential test (difftest64.py) checks both against the hardware. A body uses a builtin only where the
+ * compiler has it, and falls back to the lane loop otherwise.
+ */
+#ifndef __has_builtin
+#define __has_builtin(x) 0
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define CPU64_VEC 1
+typedef int8_t cpu64_i8x16 __attribute__((vector_size(16)));
+typedef uint8_t cpu64_u8x16 __attribute__((vector_size(16)));
+typedef int16_t cpu64_i16x8 __attribute__((vector_size(16)));
+typedef uint16_t cpu64_u16x8 __attribute__((vector_size(16)));
+typedef int32_t cpu64_i32x4 __attribute__((vector_size(16)));
+typedef uint32_t cpu64_u32x4 __attribute__((vector_size(16)));
+typedef int64_t cpu64_i64x2 __attribute__((vector_size(16)));
+typedef uint64_t cpu64_u64x2 __attribute__((vector_size(16)));
+typedef float cpu64_f32x4 __attribute__((vector_size(16)));
+typedef double cpu64_f64x2 __attribute__((vector_size(16)));
+typedef int32_t cpu64_i32x8 __attribute__((vector_size(32)));
+typedef uint32_t cpu64_u32x8 __attribute__((vector_size(32)));
+typedef int8_t cpu64_i8x8 __attribute__((vector_size(8)));
+typedef uint8_t cpu64_u8x8 __attribute__((vector_size(8)));
+typedef int16_t cpu64_i16x4 __attribute__((vector_size(8)));
+#else
+#define CPU64_VEC 0
+#endif
+#define CPU64_VEC_SHUFFLE (CPU64_VEC && __has_builtin(__builtin_shufflevector))
+#define CPU64_VEC_CONVERT (CPU64_VEC && __has_builtin(__builtin_convertvector))
+#define CPU64_VEC_SAT (CPU64_VEC && __has_builtin(__builtin_elementwise_add_sat) && __has_builtin(__builtin_elementwise_sub_sat))
+
+/* Two-operand lane maps: a vector expression of va and vb, or the same per-lane expression of a.f[i] and b.f[i]. */
+#if CPU64_VEC
+#define CPU64_PACKED2(name, vt, f, n, vexpr, lexpr) \
+    static inline XMM name(XMM a, XMM b) { vt va, vb, vr; XMM r; memcpy(&va, &a, 16); memcpy(&vb, &b, 16); \
+        vr = (vt)(vexpr); memcpy(&r, &vr, 16); return r; }
+#else
+#define CPU64_PACKED2(name, vt, f, n, vexpr, lexpr) \
+    static inline XMM name(XMM a, XMM b) { XMM r; for (int i = 0; i < (n); i++) r.f[i] = (lexpr); return r; }
+#endif
+/* The lane loop for every compiler, for the operations whose vector form needs a builtin the compiler may lack. */
+#define CPU64_LANES2(name, f, n, lexpr) \
+    static inline XMM name(XMM a, XMM b) { XMM r; for (int i = 0; i < (n); i++) r.f[i] = (lexpr); return r; }
+
+/* PADD / PSUB: wrapping, on the unsigned lane (the signed forms differ only in their compares). */
+CPU64_PACKED2(sse_paddb, cpu64_u8x16, u8, 16, va + vb, (uint8_t)(a.u8[i] + b.u8[i]))
+CPU64_PACKED2(sse_paddw, cpu64_u16x8, u16, 8, va + vb, (uint16_t)(a.u16[i] + b.u16[i]))
+CPU64_PACKED2(sse_paddd, cpu64_u32x4, u32, 4, va + vb, a.u32[i] + b.u32[i])
+CPU64_PACKED2(sse_paddq, cpu64_u64x2, u64, 2, va + vb, a.u64[i] + b.u64[i])
+CPU64_PACKED2(sse_psubb, cpu64_u8x16, u8, 16, va - vb, (uint8_t)(a.u8[i] - b.u8[i]))
+CPU64_PACKED2(sse_psubw, cpu64_u16x8, u16, 8, va - vb, (uint16_t)(a.u16[i] - b.u16[i]))
+CPU64_PACKED2(sse_psubd, cpu64_u32x4, u32, 4, va - vb, a.u32[i] - b.u32[i])
+CPU64_PACKED2(sse_psubq, cpu64_u64x2, u64, 2, va - vb, a.u64[i] - b.u64[i])
+
+/* Saturating add and subtract: the exact sum or difference, clamped to the lane type. */
+#define CPU64_SAT_LANE(f, op, lo, hi) \
+    (((int64_t)a.f[i] op (int64_t)b.f[i]) < (lo) ? (lo) : ((int64_t)a.f[i] op (int64_t)b.f[i]) > (hi) ? (hi) \
+     : ((int64_t)a.f[i] op (int64_t)b.f[i]))
+#if CPU64_VEC_SAT
+CPU64_PACKED2(sse_paddsb, cpu64_i8x16, i8, 16, __builtin_elementwise_add_sat(va, vb), 0)
+CPU64_PACKED2(sse_paddsw, cpu64_i16x8, i16, 8, __builtin_elementwise_add_sat(va, vb), 0)
+CPU64_PACKED2(sse_psubsb, cpu64_i8x16, i8, 16, __builtin_elementwise_sub_sat(va, vb), 0)
+CPU64_PACKED2(sse_psubsw, cpu64_i16x8, i16, 8, __builtin_elementwise_sub_sat(va, vb), 0)
+CPU64_PACKED2(sse_paddusb, cpu64_u8x16, u8, 16, __builtin_elementwise_add_sat(va, vb), 0)
+CPU64_PACKED2(sse_paddusw, cpu64_u16x8, u16, 8, __builtin_elementwise_add_sat(va, vb), 0)
+CPU64_PACKED2(sse_psubusb, cpu64_u8x16, u8, 16, __builtin_elementwise_sub_sat(va, vb), 0)
+CPU64_PACKED2(sse_psubusw, cpu64_u16x8, u16, 8, __builtin_elementwise_sub_sat(va, vb), 0)
+#else
+CPU64_LANES2(sse_paddsb, i8, 16, (int8_t)CPU64_SAT_LANE(i8, +, -0x80, 0x7f))
+CPU64_LANES2(sse_paddsw, i16, 8, (int16_t)CPU64_SAT_LANE(i16, +, -0x8000, 0x7fff))
+CPU64_LANES2(sse_psubsb, i8, 16, (int8_t)CPU64_SAT_LANE(i8, -, -0x80, 0x7f))
+CPU64_LANES2(sse_psubsw, i16, 8, (int16_t)CPU64_SAT_LANE(i16, -, -0x8000, 0x7fff))
+CPU64_LANES2(sse_paddusb, u8, 16, (uint8_t)CPU64_SAT_LANE(u8, +, 0, 0xff))
+CPU64_LANES2(sse_paddusw, u16, 8, (uint16_t)CPU64_SAT_LANE(u16, +, 0, 0xffff))
+CPU64_LANES2(sse_psubusb, u8, 16, (uint8_t)CPU64_SAT_LANE(u8, -, 0, 0xff))
+CPU64_LANES2(sse_psubusw, u16, 8, (uint16_t)CPU64_SAT_LANE(u16, -, 0, 0xffff))
+#endif
+
+/* PCMPEQ / PCMPGT: all ones or zero per lane. A vector compare already gives -1 or 0 in a lane of the same width. */
+CPU64_PACKED2(sse_pcmpeqb, cpu64_u8x16, u8, 16, va == vb, a.u8[i] == b.u8[i] ? 0xffu : 0u)
+CPU64_PACKED2(sse_pcmpeqw, cpu64_u16x8, u16, 8, va == vb, a.u16[i] == b.u16[i] ? 0xffffu : 0u)
+CPU64_PACKED2(sse_pcmpeqd, cpu64_u32x4, u32, 4, va == vb, a.u32[i] == b.u32[i] ? 0xffffffffu : 0u)
+CPU64_PACKED2(sse_pcmpeqq, cpu64_u64x2, u64, 2, va == vb, a.u64[i] == b.u64[i] ? UINT64_MAX : 0u)
+CPU64_PACKED2(sse_pcmpgtb, cpu64_i8x16, u8, 16, va > vb, a.i8[i] > b.i8[i] ? 0xffu : 0u)
+CPU64_PACKED2(sse_pcmpgtw, cpu64_i16x8, u16, 8, va > vb, a.i16[i] > b.i16[i] ? 0xffffu : 0u)
+CPU64_PACKED2(sse_pcmpgtd, cpu64_i32x4, u32, 4, va > vb, a.i32[i] > b.i32[i] ? 0xffffffffu : 0u)
+
+/* PMIN / PMAX: a select through the compare mask, which C allows on vectors where ?: is C++ only. */
+#define CPU64_SEL(vt, m, x, y) ((vt)(((m) & (vt)(x)) | (~(m) & (vt)(y))))
+CPU64_PACKED2(sse_pminub, cpu64_u8x16, u8, 16, CPU64_SEL(cpu64_u8x16, (cpu64_u8x16)(va < vb), va, vb), a.u8[i] < b.u8[i] ? a.u8[i] : b.u8[i])
+CPU64_PACKED2(sse_pmaxub, cpu64_u8x16, u8, 16, CPU64_SEL(cpu64_u8x16, (cpu64_u8x16)(va > vb), va, vb), a.u8[i] > b.u8[i] ? a.u8[i] : b.u8[i])
+CPU64_PACKED2(sse_pminsb, cpu64_i8x16, i8, 16, CPU64_SEL(cpu64_i8x16, (cpu64_i8x16)(va < vb), va, vb), a.i8[i] < b.i8[i] ? a.i8[i] : b.i8[i])
+CPU64_PACKED2(sse_pmaxsb, cpu64_i8x16, i8, 16, CPU64_SEL(cpu64_i8x16, (cpu64_i8x16)(va > vb), va, vb), a.i8[i] > b.i8[i] ? a.i8[i] : b.i8[i])
+CPU64_PACKED2(sse_pminuw, cpu64_u16x8, u16, 8, CPU64_SEL(cpu64_u16x8, (cpu64_u16x8)(va < vb), va, vb), a.u16[i] < b.u16[i] ? a.u16[i] : b.u16[i])
+CPU64_PACKED2(sse_pmaxuw, cpu64_u16x8, u16, 8, CPU64_SEL(cpu64_u16x8, (cpu64_u16x8)(va > vb), va, vb), a.u16[i] > b.u16[i] ? a.u16[i] : b.u16[i])
+CPU64_PACKED2(sse_pminsw, cpu64_i16x8, i16, 8, CPU64_SEL(cpu64_i16x8, (cpu64_i16x8)(va < vb), va, vb), a.i16[i] < b.i16[i] ? a.i16[i] : b.i16[i])
+CPU64_PACKED2(sse_pmaxsw, cpu64_i16x8, i16, 8, CPU64_SEL(cpu64_i16x8, (cpu64_i16x8)(va > vb), va, vb), a.i16[i] > b.i16[i] ? a.i16[i] : b.i16[i])
+CPU64_PACKED2(sse_pminud, cpu64_u32x4, u32, 4, CPU64_SEL(cpu64_u32x4, (cpu64_u32x4)(va < vb), va, vb), a.u32[i] < b.u32[i] ? a.u32[i] : b.u32[i])
+CPU64_PACKED2(sse_pmaxud, cpu64_u32x4, u32, 4, CPU64_SEL(cpu64_u32x4, (cpu64_u32x4)(va > vb), va, vb), a.u32[i] > b.u32[i] ? a.u32[i] : b.u32[i])
+CPU64_PACKED2(sse_pminsd, cpu64_i32x4, i32, 4, CPU64_SEL(cpu64_i32x4, (cpu64_i32x4)(va < vb), va, vb), a.i32[i] < b.i32[i] ? a.i32[i] : b.i32[i])
+CPU64_PACKED2(sse_pmaxsd, cpu64_i32x4, i32, 4, CPU64_SEL(cpu64_i32x4, (cpu64_i32x4)(va > vb), va, vb), a.i32[i] > b.i32[i] ? a.i32[i] : b.i32[i])
+
+/* PMULLW keeps the low 16 bits of each product, PMULHW / PMULHUW the high 16 of the signed / unsigned product. */
+CPU64_PACKED2(sse_pmullw, cpu64_u16x8, u16, 8, va * vb, (uint16_t)((uint32_t)a.u16[i] * b.u16[i]))
+#if CPU64_VEC_CONVERT
+CPU64_PACKED2(sse_pmulhw, cpu64_i16x8, i16, 8,
+              __builtin_convertvector((__builtin_convertvector(va, cpu64_i32x8) * __builtin_convertvector(vb, cpu64_i32x8)) >> 16, cpu64_i16x8), 0)
+CPU64_PACKED2(sse_pmulhuw, cpu64_u16x8, u16, 8,
+              __builtin_convertvector((__builtin_convertvector(va, cpu64_u32x8) * __builtin_convertvector(vb, cpu64_u32x8)) >> 16, cpu64_u16x8), 0)
+#else
+CPU64_LANES2(sse_pmulhw, u16, 8, (uint16_t)(((int32_t)a.i16[i] * (int32_t)b.i16[i]) >> 16))
+CPU64_LANES2(sse_pmulhuw, u16, 8, (uint16_t)(((uint32_t)a.u16[i] * (uint32_t)b.u16[i]) >> 16))
+#endif
+CPU64_LANES2(sse_pmaddwd, i32, 4, (int32_t)((uint32_t)((int32_t)a.i16[2 * i] * b.i16[2 * i]) + (uint32_t)((int32_t)a.i16[2 * i + 1] * b.i16[2 * i + 1])))
+CPU64_LANES2(sse_pavgb, u8, 16, (uint8_t)(((uint32_t)a.u8[i] + b.u8[i] + 1) >> 1))
+CPU64_LANES2(sse_pavgw, u16, 8, (uint16_t)(((uint32_t)a.u16[i] + b.u16[i] + 1) >> 1))
+
+/* ADDPS and the rest of the packed float arithmetic, lane by lane in IEEE single or double. */
+CPU64_PACKED2(sse_addps, cpu64_f32x4, f32, 4, va + vb, a.f32[i] + b.f32[i])
+CPU64_PACKED2(sse_subps, cpu64_f32x4, f32, 4, va - vb, a.f32[i] - b.f32[i])
+CPU64_PACKED2(sse_mulps, cpu64_f32x4, f32, 4, va * vb, a.f32[i] * b.f32[i])
+CPU64_PACKED2(sse_divps, cpu64_f32x4, f32, 4, va / vb, a.f32[i] / b.f32[i])
+CPU64_PACKED2(sse_addpd, cpu64_f64x2, f64, 2, va + vb, a.f64[i] + b.f64[i])
+CPU64_PACKED2(sse_subpd, cpu64_f64x2, f64, 2, va - vb, a.f64[i] - b.f64[i])
+CPU64_PACKED2(sse_mulpd, cpu64_f64x2, f64, 2, va * vb, a.f64[i] * b.f64[i])
+CPU64_PACKED2(sse_divpd, cpu64_f64x2, f64, 2, va / vb, a.f64[i] / b.f64[i])
+
+/* PUNPCKL / PUNPCKH: interleave the low or high halves of the two registers, destination lane first. */
+#if CPU64_VEC_SHUFFLE
+CPU64_PACKED2(sse_punpcklbw, cpu64_u8x16, u8, 16, __builtin_shufflevector(va, vb, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23), 0)
+CPU64_PACKED2(sse_punpckhbw, cpu64_u8x16, u8, 16, __builtin_shufflevector(va, vb, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31), 0)
+CPU64_PACKED2(sse_punpcklwd, cpu64_u16x8, u16, 8, __builtin_shufflevector(va, vb, 0, 8, 1, 9, 2, 10, 3, 11), 0)
+CPU64_PACKED2(sse_punpckhwd, cpu64_u16x8, u16, 8, __builtin_shufflevector(va, vb, 4, 12, 5, 13, 6, 14, 7, 15), 0)
+CPU64_PACKED2(sse_punpckldq, cpu64_u32x4, u32, 4, __builtin_shufflevector(va, vb, 0, 4, 1, 5), 0)
+CPU64_PACKED2(sse_punpckhdq, cpu64_u32x4, u32, 4, __builtin_shufflevector(va, vb, 2, 6, 3, 7), 0)
+CPU64_PACKED2(sse_punpcklqdq, cpu64_u64x2, u64, 2, __builtin_shufflevector(va, vb, 0, 2), 0)
+CPU64_PACKED2(sse_punpckhqdq, cpu64_u64x2, u64, 2, __builtin_shufflevector(va, vb, 1, 3), 0)
+#else
+CPU64_LANES2(sse_punpcklbw, u8, 16, (i & 1 ? b : a).u8[i >> 1])
+CPU64_LANES2(sse_punpckhbw, u8, 16, (i & 1 ? b : a).u8[8 + (i >> 1)])
+CPU64_LANES2(sse_punpcklwd, u16, 8, (i & 1 ? b : a).u16[i >> 1])
+CPU64_LANES2(sse_punpckhwd, u16, 8, (i & 1 ? b : a).u16[4 + (i >> 1)])
+CPU64_LANES2(sse_punpckldq, u32, 4, (i & 1 ? b : a).u32[i >> 1])
+CPU64_LANES2(sse_punpckhdq, u32, 4, (i & 1 ? b : a).u32[2 + (i >> 1)])
+CPU64_LANES2(sse_punpcklqdq, u64, 2, (i & 1 ? b : a).u64[i >> 1])
+CPU64_LANES2(sse_punpckhqdq, u64, 2, (i & 1 ? b : a).u64[1 + (i >> 1)])
+#endif
+
+/* PACKSS / PACKUS: each lane of the destination, then of the source, narrowed with saturation to the destination
+ * type (PACKUSWB clamps a SIGNED word to an UNSIGNED byte). */
+#define CPU64_PACK_LANE(sf, n, lo, hi) \
+    ((i < (n) ? a.sf[i] : b.sf[i - (n)]) < (lo) ? (lo) : (i < (n) ? a.sf[i] : b.sf[i - (n)]) > (hi) ? (hi) \
+     : (i < (n) ? a.sf[i] : b.sf[i - (n)]))
+#if CPU64_VEC_SHUFFLE && CPU64_VEC_CONVERT
+static inline cpu64_i16x8 cpu64_clamp_i16(cpu64_i16x8 v, int16_t lo, int16_t hi)
+{
+    cpu64_i16x8 l = v < lo, h = v > hi;
+    v = (v & ~l) | ((cpu64_i16x8){0} + lo & l);
+    return (v & ~h) | ((cpu64_i16x8){0} + hi & h);
+}
+static inline cpu64_i32x4 cpu64_clamp_i32(cpu64_i32x4 v, int32_t lo, int32_t hi)
+{
+    cpu64_i32x4 l = v < lo, h = v > hi;
+    v = (v & ~l) | ((cpu64_i32x4){0} + lo & l);
+    return (v & ~h) | ((cpu64_i32x4){0} + hi & h);
+}
+CPU64_PACKED2(sse_packsswb, cpu64_i8x16, i8, 16,
+              __builtin_shufflevector(__builtin_convertvector(cpu64_clamp_i16((cpu64_i16x8)va, -0x80, 0x7f), cpu64_i8x8),
+                                      __builtin_convertvector(cpu64_clamp_i16((cpu64_i16x8)vb, -0x80, 0x7f), cpu64_i8x8),
+                                      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), 0)
+CPU64_PACKED2(sse_packuswb, cpu64_u8x16, u8, 16,
+              __builtin_shufflevector(__builtin_convertvector(cpu64_clamp_i16((cpu64_i16x8)va, 0, 0xff), cpu64_u8x8),
+                                      __builtin_convertvector(cpu64_clamp_i16((cpu64_i16x8)vb, 0, 0xff), cpu64_u8x8),
+                                      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), 0)
+CPU64_PACKED2(sse_packssdw, cpu64_i16x8, i16, 8,
+              __builtin_shufflevector(__builtin_convertvector(cpu64_clamp_i32((cpu64_i32x4)va, -0x8000, 0x7fff), cpu64_i16x4),
+                                      __builtin_convertvector(cpu64_clamp_i32((cpu64_i32x4)vb, -0x8000, 0x7fff), cpu64_i16x4),
+                                      0, 1, 2, 3, 4, 5, 6, 7), 0)
+#else
+CPU64_LANES2(sse_packsswb, i8, 16, (int8_t)CPU64_PACK_LANE(i16, 8, -0x80, 0x7f))
+CPU64_LANES2(sse_packuswb, u8, 16, (uint8_t)CPU64_PACK_LANE(i16, 8, 0, 0xff))
+CPU64_LANES2(sse_packssdw, i16, 8, (int16_t)CPU64_PACK_LANE(i32, 4, -0x8000, 0x7fff))
+#endif
+
+/* PSLL / PSRL / PSRA by a count (an immediate or the low quadword of a register). A count at or past the lane width
+ * clears the lanes; an arithmetic shift saturates the count instead, so every lane becomes its sign. */
+#if CPU64_VEC
+#define CPU64_SHIFT(name, vt, f, n, w, op, arith) \
+    static inline XMM name(XMM a, uint64_t cnt) { vt va; XMM r; \
+        if (cnt >= (w)) { if (!(arith)) { memset(&r, 0, 16); return r; } cnt = (w) - 1; } \
+        memcpy(&va, &a, 16); va = va op (int)cnt; memcpy(&r, &va, 16); return r; }
+#else
+#define CPU64_SHIFT(name, vt, f, n, w, op, arith) \
+    static inline XMM name(XMM a, uint64_t cnt) { XMM r; \
+        if (cnt >= (w)) { if (!(arith)) { memset(&r, 0, 16); return r; } cnt = (w) - 1; } \
+        for (int i = 0; i < (n); i++) r.f[i] = a.f[i] op (int)cnt; return r; }
+#endif
+CPU64_SHIFT(sse_psllw, cpu64_u16x8, u16, 8, 16, <<, 0)
+CPU64_SHIFT(sse_psrlw, cpu64_u16x8, u16, 8, 16, >>, 0)
+CPU64_SHIFT(sse_psraw, cpu64_i16x8, i16, 8, 16, >>, 1)
+CPU64_SHIFT(sse_pslld, cpu64_u32x4, u32, 4, 32, <<, 0)
+CPU64_SHIFT(sse_psrld, cpu64_u32x4, u32, 4, 32, >>, 0)
+CPU64_SHIFT(sse_psrad, cpu64_i32x4, i32, 4, 32, >>, 1)
+CPU64_SHIFT(sse_psllq, cpu64_u64x2, u64, 2, 64, <<, 0)
+CPU64_SHIFT(sse_psrlq, cpu64_u64x2, u64, 2, 64, >>, 0)
+
+/* PSLLDQ / PSRLDQ: the whole register shifted by bytes, zeros shifted in; a count past 15 clears it. */
+static inline XMM sse_pslldq(XMM a, unsigned nb)
+{
+    uint8_t t[32] = {0};
+    XMM r;
+    if (nb > 16) nb = 16;
+    memcpy(t + 16, &a, 16);
+    memcpy(&r, t + 16 - nb, 16);
+    return r;
+}
+static inline XMM sse_psrldq(XMM a, unsigned nb)
+{
+    uint8_t t[32] = {0};
+    XMM r;
+    if (nb > 16) nb = 16;
+    memcpy(t, &a, 16);
+    memcpy(&r, t + nb, 16);
+    return r;
+}
+
+/* PSHUFD / PSHUFLW / PSHUFHW with their immediate selector: the lanes are picked from a copy of the source, and the
+ * half a word form does not shuffle is copied unchanged. */
+static inline XMM sse_pshufd(XMM a, unsigned imm)
+{
+    XMM r;
+    for (int i = 0; i < 4; i++) r.u32[i] = a.u32[(imm >> (2 * i)) & 3];
+    return r;
+}
+static inline XMM sse_pshuflw(XMM a, unsigned imm)
+{
+    XMM r = a;
+    for (int i = 0; i < 4; i++) r.u16[i] = a.u16[(imm >> (2 * i)) & 3];
+    return r;
+}
+static inline XMM sse_pshufhw(XMM a, unsigned imm)
+{
+    XMM r = a;
+    for (int i = 0; i < 4; i++) r.u16[4 + i] = a.u16[4 + ((imm >> (2 * i)) & 3)];
+    return r;
+}
+
 /* SSE scalar and packed lane operations. The lane type picks the overload where C has no overloading. */
 static inline float sse_minf(float a, float b) { return a < b ? a : b; }
 static inline float sse_maxf(float a, float b) { return a > b ? a : b; }
