@@ -59,6 +59,9 @@ typedef struct CPU {
     uint16_t fpu_sw;
     uint16_t fpu_cw;
     uint8_t fpu_tag[8];
+    /* The runtime's own per-thread data (the host's dispatch cache), reached from the CPU it is handed without a
+     * thread-local lookup. Lifted code never touches it. */
+    void *host;
 } CPU;
 
 /* Set by the host: the host address of guest address 0, and the TEB of the running thread (gs:). */
@@ -73,6 +76,28 @@ extern RECOMP_TLS uint8_t *recomp_gs_base;
 void dispatch(CPU *c, uint64_t target);
 /* The same, for an indirect jump (no return address was pushed). */
 void dispatch_jmp(CPU *c, uint64_t target);
+
+/* Call-site caches for indirect calls (opt-in: -DRECOMP64_SITE_CACHE on the lifted sources, GCC/Clang only).
+ * Each dispatch(c, t) in lifted code gets its own static word, a pointer to an immutable {va, fn} pair the host
+ * resolved for that site last time: the host's dispatch table entry of a lifted body, or an entry the host made once
+ * for an import that forwards to a lifted export. A hit is one load and one compare, then a direct call of the body;
+ * a miss (or a target the host does not cache: shims, sentinels) goes to recomp64_dispatch_miss, which runs the
+ * target as dispatch() would and may fill the word. One pointer is stored and loaded as a whole and what it points to
+ * never changes, so threads racing on a site only ever see a complete pair. The host's own sources leave the define
+ * out and call the dispatch() function itself. */
+typedef struct recomp64_site { uint64_t va; void (*fn)(CPU *c); } recomp64_site_t;
+void recomp64_dispatch_miss(CPU *c, uint64_t target, const recomp64_site_t **site);
+#if defined(RECOMP64_SITE_CACHE) && (defined(__GNUC__) || defined(__clang__))
+static inline void recomp64_dispatch_site(CPU *c, uint64_t target, const recomp64_site_t **site)
+{
+    const recomp64_site_t *e = __atomic_load_n(site, __ATOMIC_RELAXED);
+    if (__builtin_expect(e != NULL && e->va == target, 1)) { e->fn(c); return; }
+    recomp64_dispatch_miss(c, target, site);
+}
+#define RECOMP64_SITE_ ({ static const recomp64_site_t *recomp64_site_word_; &recomp64_site_word_; })
+#define dispatch(c, target) recomp64_dispatch_site((c), (target), RECOMP64_SITE_)
+#define dispatch_jmp(c, target) recomp64_dispatch_site((c), (target), RECOMP64_SITE_)
+#endif
 /* An instruction the lifter could not translate. Never returns. */
 void recomp_todo(uint64_t address, const char *what);
 #define RECOMP_TODO(address, what) recomp_todo((address), (what))
@@ -195,6 +220,55 @@ static inline void fpu_free(CPU *c, int i) { c->fpu_tag[fpu_phys(c, i)] = 0; }
 
 static inline void fpu_clear_exceptions(CPU *c) { c->fpu_sw &= (uint16_t)~FPU_EXC_MASK; }
 
+/* FXSAVE / FXRSTOR: the 512-byte image of the x87, MXCSR and XMM state. Code saves it around work that changes
+ * the rounding or flush-to-zero bits (an audio mixer's thread) and restores it after; the registers are doubles here,
+ * so ST(i) goes through the 80-bit layout the image has. */
+static inline void fpu_ext80_store(uint64_t a, double v)
+{
+    uint64_t b; memcpy(&b, &v, 8);
+    uint16_t sign = (uint16_t)((b >> 48) & 0x8000u), e = (uint16_t)((b >> 52) & 0x7FF);
+    uint64_t f = b & 0xFFFFFFFFFFFFFull, mant;
+    uint16_t ex;
+    if (e == 0 && f == 0) { mant = 0; ex = 0; }
+    else if (e == 0x7FF) { mant = 0x8000000000000000ull | (f << 11); ex = 0x7FFF; }
+    else if (e == 0) {                                   /* a double denormal is a normal extended number */
+        int sh = 0; while (!(f & (1ull << 52))) { f <<= 1; sh++; }
+        mant = f << 11; ex = (uint16_t)(15360 + 1 - sh);
+    } else { mant = 0x8000000000000000ull | (f << 11); ex = (uint16_t)(e - 1023 + 16383); }
+    wr64(a, mant); wr16(a + 8, (uint16_t)(sign | ex));
+}
+static inline double fpu_ext80_load(uint64_t a)
+{
+    uint64_t mant = rd64(a); uint16_t se = rd16(a + 8);
+    int ex = se & 0x7FFF;
+    double v;
+    if (ex == 0x7FFF) { uint64_t b = 0x7FF0000000000000ull | ((mant << 1) >> 12); memcpy(&v, &b, 8); }
+    else v = ldexp((double)mant, ex - 16383 - 63);
+    return (se & 0x8000) ? -v : v;
+}
+static inline void cpu_fxsave(CPU *c, uint64_t a)
+{
+    memset(recomp_host(a), 0, 512);
+    wr16(a, c->fpu_cw ? c->fpu_cw : 0x027F);
+    wr16(a + 2, c->fpu_sw);
+    uint8_t tags = 0;
+    for (int p = 0; p < 8; p++) if (c->fpu_tag[p]) tags |= (uint8_t)(1u << p);
+    memcpy(recomp_host(a + 4), &tags, 1);
+    wr32(a + 24, c->mxcsr ? c->mxcsr : 0x1F80);
+    wr32(a + 28, 0xFFFF);                                /* MXCSR_MASK */
+    for (int i = 0; i < 8; i++) fpu_ext80_store(a + 32 + 16ull * (uint64_t)i, c->st[(fpu_top(c) + i) & 7]);
+    for (int i = 0; i < 16; i++) memcpy(recomp_host(a + 160 + 16ull * (uint64_t)i), &c->xmm[i], 16);
+}
+static inline void cpu_fxrstor(CPU *c, uint64_t a)
+{
+    c->fpu_cw = rd16(a);
+    c->fpu_sw = rd16(a + 2);
+    uint8_t tags; memcpy(&tags, recomp_host(a + 4), 1);
+    for (int p = 0; p < 8; p++) c->fpu_tag[p] = (uint8_t)((tags >> p) & 1);
+    c->mxcsr = rd32(a + 24);
+    for (int i = 0; i < 8; i++) c->st[(fpu_top(c) + i) & 7] = fpu_ext80_load(a + 32 + 16ull * (uint64_t)i);
+    for (int i = 0; i < 16; i++) memcpy(&c->xmm[i], recomp_host(a + 160 + 16ull * (uint64_t)i), 16);
+}
 static inline void fpu_init(CPU *c)
 {
     memset(c->st, 0, sizeof c->st);
@@ -535,7 +609,17 @@ static inline void bitscan_undef_flags(CPU *c)
     c->cf = 0; c->of = 0; c->sf = 0; c->af = 0; c->pf = 0;
 }
 
-/* Interlocked operations on a guest address: the LOCK prefix of XADD and CMPXCHG. */
+/* Interlocked operations on a guest address: the LOCK prefix of XADD and CMPXCHG.
+ *
+ * A CMPXCHG that fails found a value another thread has not changed yet. A runtime that runs one guest thread at a
+ * time defines RECOMP_CONTENDED as the name of a function that lets the others run: a spin loop on CMPXCHG then
+ * makes progress instead of holding the CPU for ever. */
+#ifdef RECOMP_CONTENDED
+void RECOMP_CONTENDED(void);
+#define recomp_contended() RECOMP_CONTENDED()
+#else
+#define recomp_contended() ((void)0)
+#endif
 #if defined(_MSC_VER)
 #include <intrin.h>
 static inline uint32_t atomic_xadd32(uint64_t a, uint32_t v)
@@ -548,12 +632,16 @@ static inline uint64_t atomic_xadd64(uint64_t a, uint64_t v)
 }
 static inline uint32_t atomic_cmpxchg32(uint64_t a, uint32_t expected, uint32_t desired)
 {
-    return (uint32_t)_InterlockedCompareExchange((volatile long *)recomp_host(a), (long)desired, (long)expected);
+    uint32_t old = (uint32_t)_InterlockedCompareExchange((volatile long *)recomp_host(a), (long)desired, (long)expected);
+    if (old != expected) recomp_contended();
+    return old;
 }
 static inline uint64_t atomic_cmpxchg64(uint64_t a, uint64_t expected, uint64_t desired)
 {
-    return (uint64_t)_InterlockedCompareExchange64((volatile __int64 *)recomp_host(a), (__int64)desired,
-                                                   (__int64)expected);
+    uint64_t old = (uint64_t)_InterlockedCompareExchange64((volatile __int64 *)recomp_host(a), (__int64)desired,
+                                                           (__int64)expected);
+    if (old != expected) recomp_contended();
+    return old;
 }
 #else
 static inline uint32_t atomic_xadd32(uint64_t a, uint32_t v)
@@ -567,15 +655,67 @@ static inline uint64_t atomic_xadd64(uint64_t a, uint64_t v)
 static inline uint32_t atomic_cmpxchg32(uint64_t a, uint32_t expected, uint32_t desired)
 {
     uint32_t old = expected;
-    __atomic_compare_exchange_n((uint32_t *)recomp_host(a), &old, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    if (!__atomic_compare_exchange_n((uint32_t *)recomp_host(a), &old, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        recomp_contended();
     return old;
 }
 static inline uint64_t atomic_cmpxchg64(uint64_t a, uint64_t expected, uint64_t desired)
 {
     uint64_t old = expected;
-    __atomic_compare_exchange_n((uint64_t *)recomp_host(a), &old, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    if (!__atomic_compare_exchange_n((uint64_t *)recomp_host(a), &old, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        recomp_contended();
     return old;
 }
+#endif
+
+/* The other LOCK-prefixed read-modify-writes (lift64_cpu.py, _locked_rmw) become a loop: read, compute, and
+ * compare-and-swap until no other thread wrote in between. XCHG with memory is always locked. */
+#if defined(_MSC_VER)
+static inline uint8_t atomic_ld8(uint64_t a) { return *(volatile uint8_t *)recomp_host(a); }
+static inline uint16_t atomic_ld16(uint64_t a) { return *(volatile uint16_t *)recomp_host(a); }
+static inline uint32_t atomic_ld32(uint64_t a) { return *(volatile uint32_t *)recomp_host(a); }
+static inline uint64_t atomic_ld64(uint64_t a) { return *(volatile uint64_t *)recomp_host(a); }
+static inline int atomic_cas8(uint64_t a, uint8_t expected, uint8_t desired)
+{
+    return (uint8_t)_InterlockedCompareExchange8((volatile char *)recomp_host(a), (char)desired, (char)expected) == expected;
+}
+static inline int atomic_cas16(uint64_t a, uint16_t expected, uint16_t desired)
+{
+    return (uint16_t)_InterlockedCompareExchange16((volatile short *)recomp_host(a), (short)desired, (short)expected) == expected;
+}
+static inline int atomic_cas32(uint64_t a, uint32_t expected, uint32_t desired)
+{
+    return (uint32_t)_InterlockedCompareExchange((volatile long *)recomp_host(a), (long)desired, (long)expected) == expected;
+}
+static inline int atomic_cas64(uint64_t a, uint64_t expected, uint64_t desired)
+{
+    return (uint64_t)_InterlockedCompareExchange64((volatile __int64 *)recomp_host(a), (__int64)desired,
+                                                   (__int64)expected) == expected;
+}
+static inline uint8_t atomic_xchg8(uint64_t a, uint8_t v) { return (uint8_t)_InterlockedExchange8((volatile char *)recomp_host(a), (char)v); }
+static inline uint16_t atomic_xchg16(uint64_t a, uint16_t v) { return (uint16_t)_InterlockedExchange16((volatile short *)recomp_host(a), (short)v); }
+static inline uint32_t atomic_xchg32(uint64_t a, uint32_t v) { return (uint32_t)_InterlockedExchange((volatile long *)recomp_host(a), (long)v); }
+static inline uint64_t atomic_xchg64(uint64_t a, uint64_t v) { return (uint64_t)_InterlockedExchange64((volatile __int64 *)recomp_host(a), (__int64)v); }
+#else
+#define CPU64_ATOMIC_WIDTH(w)                                                                                       \
+static inline uint##w##_t atomic_ld##w(uint64_t a)                                                                  \
+{                                                                                                                   \
+    return __atomic_load_n((uint##w##_t *)recomp_host(a), __ATOMIC_RELAXED);                                        \
+}                                                                                                                   \
+static inline int atomic_cas##w(uint64_t a, uint##w##_t expected, uint##w##_t desired)                              \
+{                                                                                                                   \
+    return __atomic_compare_exchange_n((uint##w##_t *)recomp_host(a), &expected, desired, 0, __ATOMIC_SEQ_CST,      \
+                                       __ATOMIC_RELAXED);                                                           \
+}                                                                                                                   \
+static inline uint##w##_t atomic_xchg##w(uint64_t a, uint##w##_t v)                                                 \
+{                                                                                                                   \
+    return __atomic_exchange_n((uint##w##_t *)recomp_host(a), v, __ATOMIC_SEQ_CST);                                 \
+}
+CPU64_ATOMIC_WIDTH(8)
+CPU64_ATOMIC_WIDTH(16)
+CPU64_ATOMIC_WIDTH(32)
+CPU64_ATOMIC_WIDTH(64)
+#undef CPU64_ATOMIC_WIDTH
 #endif
 
 /* BSWAP. */
